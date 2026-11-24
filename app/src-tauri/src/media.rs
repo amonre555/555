@@ -1,10 +1,12 @@
 //! Contrôles multimédia du système : touches du clavier (lecture, suivant…), panneau multimédia
-//! de Windows (avec titre, artiste et pochette), MPRIS sous Linux, « À l'écoute » sous macOS et
-//! iOS (écran verrouillé, Dynamic Island, Centre de contrôle, écouteurs).
+//! de Windows (avec titre, artiste et pochette), MPRIS sous Linux, « À l'écoute » sous macOS
+//! (souvlaki) et iOS (module `ios` plus bas : écran verrouillé, Dynamic Island, Centre de
+//! contrôle, écouteurs, voiture).
 //!
 //! Les contrôles vivent dans leur propre thread (l'API Windows n'aime pas changer de thread).
 //! Il reçoit les états du lecteur et renvoie les commandes de l'utilisateur au contrôleur.
 
+#[cfg_attr(target_os = "ios", allow(unused_imports))]
 use std::{
     ffi::c_void,
     path::{Path, PathBuf},
@@ -15,6 +17,7 @@ use std::{
 use yato_core::{Controller, Snapshot, Status};
 
 use crate::cover::cover_url;
+#[cfg_attr(target_os = "ios", allow(unused_imports))]
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
     SeekDirection,
@@ -25,21 +28,21 @@ use souvlaki::{
 pub fn spawn(hwnd: Option<*mut c_void>, cover_dir: PathBuf, controller: Arc<Controller>) -> Option<mpsc::Sender<Snapshot>> {
     let (tx, rx) = mpsc::channel::<Snapshot>();
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<MediaControlEvent>();
+    #[cfg(not(target_os = "ios"))]
     let hwnd = hwnd.map(|h| h as usize); // un pointeur brut ne peut pas changer de thread
+    #[cfg(not(target_os = "ios"))]
     let config = move || PlatformConfig {
         display_name: "555",
         dbus_name: "yato",
         hwnd: hwnd.map(|h| h as *mut c_void),
     };
+    #[cfg(target_os = "ios")]
+    let _ = hwnd;
 
     // iPhone : les commandes (lecture, suivant…) s'enregistrent depuis le fil principal, comme
     // Apple le demande (on y est : appelé pendant le démarrage de l'appli).
     #[cfg(target_os = "ios")]
-    let attached = {
-        let mut controls = MediaControls::new(config()).ok()?;
-        controls.attach(move |e| { let _ = events_tx.send(e); }).ok()?;
-        controls
-    };
+    let attached = ios::Controls::attach(events_tx);
 
     std::thread::Builder::new()
         .name("yato-media-controls".into())
@@ -101,6 +104,11 @@ async fn seek(c: &Arc<Controller>, to: f64) -> yato_core::Result<()> {
         .map_err(|e| yato_core::Error::Other(e.to_string()))?
 }
 
+#[cfg(not(target_os = "ios"))]
+type Controls = MediaControls;
+#[cfg(target_os = "ios")]
+type Controls = ios::Controls;
+
 /// Ce qui est actuellement affiché par le système, pour ne lui envoyer que les changements.
 #[derive(Default)]
 struct Shown {
@@ -115,7 +123,7 @@ struct Shown {
 }
 
 impl Shown {
-    fn update(&mut self, controls: &mut MediaControls, snap: &Snapshot, cover_dir: &Path) {
+    fn update(&mut self, controls: &mut Controls, snap: &Snapshot, cover_dir: &Path) {
         let id = snap.track.as_ref().map(|t| t.id.clone());
         let duration = snap.duration.or(snap.track.as_ref().and_then(|t| t.duration)).filter(|d| *d > 0.0);
         let new_track = id != self.track_id;
@@ -157,55 +165,289 @@ impl Shown {
                 Status::Idle | Status::Error => MediaPlayback::Stopped,
             };
             let _ = controls.set_playback(playback);
-            #[cfg(target_os = "ios")]
-            ios::set_rate(snap.status == Status::Playing, snap.position.max(0.0), duration);
             self.status = Some(snap.status);
         }
         self.position = snap.position;
     }
 }
 
-/// iPhone : souvlaki donne l'état « lecture / pause » par `playbackState`, qui n'existe que sur
-/// macOS. iOS le déduit de la vitesse de lecture : sans elle, pas de boutons sur l'écran
-/// verrouillé et le temps n'avance pas. On l'ajoute à ce que souvlaki a déjà envoyé.
+
+/// iPhone : « À l'écoute » écrit directement avec MediaPlayer, comme Apple le décrit.
+///
+/// souvlaki est fait pour macOS : sur iOS il donne l'état par `playbackState` (ignoré par iOS,
+/// qui se fie à la vitesse de lecture), complète le dictionnaire par petits bouts depuis plusieurs
+/// fils à la fois (les bouts se marchent dessus : pochette, temps ou vitesse disparaissent) et
+/// crée la pochette avec une méthode abandonnée depuis iOS 10. Ici, à chaque changement, on
+/// envoie le dictionnaire complet (titre, durée, position, vitesse, pochette) depuis le fil
+/// principal.
 #[cfg(target_os = "ios")]
 mod ios {
-    use objc2::{
-        msg_send,
-        runtime::{AnyClass, AnyObject},
-    };
+    use std::{cell::RefCell, ffi::CString};
 
+    use block2::RcBlock;
+    use dispatch2::DispatchQueue;
+    use objc2::{
+        encode::{Encode, Encoding, RefEncode},
+        msg_send,
+        rc::{Retained, autoreleasepool},
+        runtime::{AnyClass, AnyObject, Bool},
+    };
+    use souvlaki::{MediaControlEvent, MediaMetadata, MediaPlayback, MediaPosition};
+    use tokio::sync::mpsc::UnboundedSender;
+
+    #[link(name = "MediaPlayer", kind = "framework")]
     unsafe extern "C" {
-        static MPNowPlayingInfoPropertyPlaybackRate: *mut AnyObject;
-        static MPNowPlayingInfoPropertyElapsedPlaybackTime: *mut AnyObject;
+        static MPMediaItemPropertyTitle: *mut AnyObject;
+        static MPMediaItemPropertyArtist: *mut AnyObject;
+        static MPMediaItemPropertyAlbumTitle: *mut AnyObject;
+        static MPMediaItemPropertyArtwork: *mut AnyObject;
         static MPMediaItemPropertyPlaybackDuration: *mut AnyObject;
+        static MPNowPlayingInfoPropertyElapsedPlaybackTime: *mut AnyObject;
+        static MPNowPlayingInfoPropertyPlaybackRate: *mut AnyObject;
+        static MPNowPlayingInfoPropertyDefaultPlaybackRate: *mut AnyObject;
+        static MPNowPlayingInfoPropertyMediaType: *mut AnyObject;
     }
 
-    pub fn set_rate(playing: bool, position: f64, duration: Option<f64>) {
+    /// MPNowPlayingInfoMediaTypeAudio : de la musique, pas une vidéo.
+    const MEDIA_TYPE_AUDIO: usize = 1;
+    /// MPNowPlayingPlaybackState.
+    const PLAYING: usize = 1;
+    const PAUSED: usize = 2;
+    /// MPRemoteCommandHandlerStatusSuccess / NoActionableNowPlayingItem.
+    const HANDLED: isize = 0;
+    const NOTHING_PLAYING: isize = 110;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    unsafe impl Encode for CGSize {
+        const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+    unsafe impl RefEncode for CGSize {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
+    }
+
+    /// Ce qu'affiche l'écran verrouillé, gardé côté Rust et renvoyé en entier à chaque fois.
+    #[derive(Clone, Default)]
+    struct Info {
+        track: bool,
+        title: String,
+        artist: String,
+        album: Option<String>,
+        duration: Option<f64>,
+        /// Fichier local de la pochette (iOS ne lit pas les adresses web).
+        cover: Option<String>,
+        elapsed: f64,
+        playing: bool,
+    }
+
+    pub struct Controls {
+        info: Info,
+    }
+
+    impl Controls {
+        /// À appeler depuis le fil principal.
+        pub fn attach(events: UnboundedSender<MediaControlEvent>) -> Self {
+            unsafe { register_commands(events) };
+            Self { info: Info::default() }
+        }
+
+        pub fn set_metadata(&mut self, m: MediaMetadata) -> Result<(), ()> {
+            let info = &mut self.info;
+            info.track = m.title.is_some();
+            info.title = m.title.unwrap_or_default().to_owned();
+            info.artist = m.artist.unwrap_or_default().to_owned();
+            info.album = m.album.filter(|a| !a.is_empty()).map(str::to_owned);
+            info.duration = m.duration.map(|d| d.as_secs_f64());
+            info.cover = m.cover_url.map(|u| u.strip_prefix("file://").unwrap_or(u).to_owned());
+            self.publish();
+            Ok(())
+        }
+
+        pub fn set_playback(&mut self, p: MediaPlayback) -> Result<(), ()> {
+            let (playing, progress) = match p {
+                MediaPlayback::Playing { progress } => (true, progress),
+                MediaPlayback::Paused { progress } => (false, progress),
+                MediaPlayback::Stopped => (false, None),
+            };
+            self.info.playing = playing;
+            if let Some(MediaPosition(d)) = progress {
+                self.info.elapsed = d.as_secs_f64();
+            }
+            self.publish();
+            Ok(())
+        }
+
+        fn publish(&self) {
+            let info = self.info.clone();
+            DispatchQueue::main().exec_async(move || autoreleasepool(|_| unsafe { show(&info) }));
+        }
+    }
+
+    thread_local! {
+        /// Pochette déjà préparée (fil principal seulement) : pas rechargée à chaque mise à jour.
+        static ARTWORK: RefCell<Option<(String, Retained<AnyObject>)>> = const { RefCell::new(None) };
+    }
+
+    unsafe fn class(name: &std::ffi::CStr) -> Option<&'static AnyClass> {
+        AnyClass::get(name)
+    }
+
+    unsafe fn ns_string(s: &str) -> *mut AnyObject {
+        let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+        let Some(cls) = (unsafe { class(c"NSString") }) else { return std::ptr::null_mut() };
+        unsafe { msg_send![cls, stringWithUTF8String: c.as_ptr()] }
+    }
+
+    unsafe fn ns_number(v: f64) -> *mut AnyObject {
+        let Some(cls) = (unsafe { class(c"NSNumber") }) else { return std::ptr::null_mut() };
+        unsafe { msg_send![cls, numberWithDouble: v] }
+    }
+
+    /// Fil principal uniquement.
+    unsafe fn show(info: &Info) {
         unsafe {
-            let (Some(center_class), Some(dict_class), Some(number_class)) = (
-                AnyClass::get(c"MPNowPlayingInfoCenter"),
-                AnyClass::get(c"NSMutableDictionary"),
-                AnyClass::get(c"NSNumber"),
-            ) else {
+            let (Some(center_class), Some(dict_class)) = (class(c"MPNowPlayingInfoCenter"), class(c"NSMutableDictionary"))
+            else {
                 return;
             };
-            let number = |v: f64| -> *mut AnyObject { msg_send![number_class, numberWithDouble: v] };
             let center: *mut AnyObject = msg_send![center_class, defaultCenter];
-            let info: *mut AnyObject = msg_send![dict_class, dictionary];
-            let previous: *mut AnyObject = msg_send![&*center, nowPlayingInfo];
-            if !previous.is_null() {
-                let _: () = msg_send![&*info, addEntriesFromDictionary: previous];
+            if center.is_null() {
+                return;
             }
-            let rate = number(if playing { 1.0 } else { 0.0 });
-            let _: () = msg_send![&*info, setObject: rate, forKey: MPNowPlayingInfoPropertyPlaybackRate];
-            let elapsed = number(position);
-            let _: () = msg_send![&*info, setObject: elapsed, forKey: MPNowPlayingInfoPropertyElapsedPlaybackTime];
-            if let Some(d) = duration {
-                let d = number(d);
-                let _: () = msg_send![&*info, setObject: d, forKey: MPMediaItemPropertyPlaybackDuration];
+            if !info.track {
+                ARTWORK.with(|a| a.borrow_mut().take());
+                let _: () = msg_send![&*center, setNowPlayingInfo: std::ptr::null_mut::<AnyObject>()];
+                return;
             }
-            let _: () = msg_send![&*center, setNowPlayingInfo: info];
+            // Session audio réactivée à chaque reprise : après une interruption (appel, Siri,
+            // autre appli), iOS la laisse inactive et retire 555 de l'écran verrouillé.
+            if info.playing {
+                crate::ios_audio_session();
+            }
+            let dict: *mut AnyObject = msg_send![dict_class, dictionary];
+            let set = |key: *mut AnyObject, value: *mut AnyObject| {
+                if !value.is_null() && !key.is_null() {
+                    let _: () = msg_send![&*dict, setObject: value, forKey: key];
+                }
+            };
+            set(MPMediaItemPropertyTitle, ns_string(&info.title));
+            set(MPMediaItemPropertyArtist, ns_string(&info.artist));
+            if let Some(album) = &info.album {
+                set(MPMediaItemPropertyAlbumTitle, ns_string(album));
+            }
+            if let Some(d) = info.duration {
+                set(MPMediaItemPropertyPlaybackDuration, ns_number(d));
+            }
+            set(MPNowPlayingInfoPropertyElapsedPlaybackTime, ns_number(info.elapsed));
+            set(MPNowPlayingInfoPropertyPlaybackRate, ns_number(if info.playing { 1.0 } else { 0.0 }));
+            set(MPNowPlayingInfoPropertyDefaultPlaybackRate, ns_number(1.0));
+            if let Some(cls) = class(c"NSNumber") {
+                let kind: *mut AnyObject = msg_send![cls, numberWithUnsignedInteger: MEDIA_TYPE_AUDIO];
+                set(MPNowPlayingInfoPropertyMediaType, kind);
+            }
+            if let Some(art) = info.cover.as_deref().and_then(|p| artwork(p)) {
+                set(MPMediaItemPropertyArtwork, art);
+            }
+            let _: () = msg_send![&*center, setNowPlayingInfo: dict];
+            // L'état explicite (lecture / pause), en plus de la vitesse : sans lui, iOS peut
+            // garder 555 « en pause » et cacher ses boutons.
+            let state_sel = objc2::sel!(setPlaybackState:);
+            let can: Bool = msg_send![&*center, respondsToSelector: state_sel];
+            if can.as_bool() {
+                let state: usize = if info.playing { PLAYING } else { PAUSED };
+                let _: () = msg_send![&*center, setPlaybackState: state];
+            }
+        }
+    }
+
+    /// La pochette (fichier local) en MPMediaItemArtwork, gardée tant que le morceau ne change pas.
+    unsafe fn artwork(path: &str) -> Option<*mut AnyObject> {
+        ARTWORK.with(|cache| unsafe {
+            let mut cache = cache.borrow_mut();
+            if let Some((p, art)) = cache.as_ref()
+                && p == path
+            {
+                return Some(Retained::as_ptr(art) as *mut AnyObject);
+            }
+            *cache = None;
+            let data: *mut AnyObject = msg_send![class(c"NSData")?, dataWithContentsOfFile: ns_string(path)];
+            if data.is_null() {
+                return None;
+            }
+            let image: *mut AnyObject = msg_send![class(c"UIImage")?, imageWithData: data];
+            let image = Retained::retain(image)?;
+            let size: CGSize = msg_send![&*image, size];
+            if size.width <= 0.0 || size.height <= 0.0 {
+                return None;
+            }
+            let handler = RcBlock::new(move |_wanted: CGSize| -> *mut AnyObject { Retained::as_ptr(&image) as *mut AnyObject });
+            let art: *mut AnyObject = msg_send![class(c"MPMediaItemArtwork")?, alloc];
+            let art: *mut AnyObject = msg_send![art, initWithBoundsSize: size, requestHandler: &*handler];
+            let art = Retained::from_raw(art)?;
+            let ptr = Retained::as_ptr(&art) as *mut AnyObject;
+            *cache = Some((path.to_owned(), art));
+            Some(ptr)
+        })
+    }
+
+    /// Boutons de l'écran verrouillé, des écouteurs et de la voiture → `events`.
+    unsafe fn register_commands(events: UnboundedSender<MediaControlEvent>) {
+        unsafe {
+            // L'appli reçoit les commandes à distance (écouteurs, voiture en Bluetooth).
+            if let Some(app_class) = class(c"UIApplication") {
+                let app: *mut AnyObject = msg_send![app_class, sharedApplication];
+                if !app.is_null() {
+                    let _: () = msg_send![&*app, beginReceivingRemoteControlEvents];
+                }
+            }
+            let Some(center_class) = class(c"MPRemoteCommandCenter") else { return };
+            let center: *mut AnyObject = msg_send![center_class, sharedCommandCenter];
+            if center.is_null() {
+                return;
+            }
+            let on = |command: *mut AnyObject, event: fn(*mut AnyObject) -> Option<MediaControlEvent>| {
+                if command.is_null() {
+                    return;
+                }
+                let events = events.clone();
+                let handler = RcBlock::new(move |e: *mut AnyObject| -> isize {
+                    match event(e).map(|ev| events.send(ev)) {
+                        Some(Ok(())) => HANDLED,
+                        _ => NOTHING_PLAYING,
+                    }
+                });
+                let _: () = msg_send![&*command, setEnabled: Bool::YES];
+                let _: *mut AnyObject = msg_send![&*command, addTargetWithHandler: &*handler];
+            };
+            on(msg_send![&*center, togglePlayPauseCommand], |_| Some(MediaControlEvent::Toggle));
+            on(msg_send![&*center, playCommand], |_| Some(MediaControlEvent::Play));
+            on(msg_send![&*center, pauseCommand], |_| Some(MediaControlEvent::Pause));
+            on(msg_send![&*center, nextTrackCommand], |_| Some(MediaControlEvent::Next));
+            on(msg_send![&*center, previousTrackCommand], |_| Some(MediaControlEvent::Previous));
+            on(msg_send![&*center, changePlaybackPositionCommand], |e| {
+                if e.is_null() {
+                    return None;
+                }
+                let at: f64 = msg_send![&*e, positionTime];
+                Some(MediaControlEvent::SetPosition(MediaPosition(std::time::Duration::from_secs_f64(at.max(0.0)))))
+            });
+            // Sans ça, iOS (et les autoradios) peuvent montrer « ±15 s » au lieu de précédent /
+            // suivant.
+            let off: [*mut AnyObject; 4] = [
+                msg_send![&*center, skipForwardCommand],
+                msg_send![&*center, skipBackwardCommand],
+                msg_send![&*center, seekForwardCommand],
+                msg_send![&*center, seekBackwardCommand],
+            ];
+            for command in off {
+                if !command.is_null() {
+                    let _: () = msg_send![&*command, setEnabled: Bool::NO];
+                }
+            }
         }
     }
 }
