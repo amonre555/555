@@ -43,6 +43,8 @@ pub fn spawn(hwnd: Option<*mut c_void>, cover_dir: PathBuf, controller: Arc<Cont
     // Apple le demande (on y est : appelé pendant le démarrage de l'appli).
     #[cfg(target_os = "ios")]
     let attached = ios::Controls::attach(events_tx);
+    #[cfg(target_os = "ios")]
+    ios::follow_session(controller.clone());
 
     std::thread::Builder::new()
         .name("yato-media-controls".into())
@@ -361,6 +363,139 @@ mod ios {
                 let state: usize = if info.playing { PLAYING } else { PAUSED };
                 let _: () = msg_send![&*center, setPlaybackState: state];
             }
+        }
+    }
+
+    /// Ce que le système fait de la session audio.
+    enum SessionEvent {
+        /// Appel, Siri, AirPods pris par un autre appareil… : le système a coupé le son.
+        Interrupted,
+        /// Fin de l'interruption ; `resume` : le système invite à reprendre la lecture.
+        InterruptionEnded { resume: bool },
+        /// Casque ou AirPods débranchés / retirés : on met en pause, comme les autres lecteurs.
+        HeadphonesGone,
+        /// Le service audio du système a redémarré : toute sortie ouverte est morte.
+        ServicesReset,
+    }
+
+    #[link(name = "AVFAudio", kind = "framework")]
+    unsafe extern "C" {
+        static AVAudioSessionInterruptionNotification: *mut AnyObject;
+        static AVAudioSessionRouteChangeNotification: *mut AnyObject;
+        static AVAudioSessionMediaServicesWereResetNotification: *mut AnyObject;
+        static AVAudioSessionInterruptionTypeKey: *mut AnyObject;
+        static AVAudioSessionInterruptionOptionKey: *mut AnyObject;
+        static AVAudioSessionRouteChangeReasonKey: *mut AnyObject;
+    }
+    const INTERRUPTION_BEGAN: usize = 1;
+    const SHOULD_RESUME: usize = 1;
+    const OLD_DEVICE_UNAVAILABLE: usize = 2;
+
+    /// Suit les interruptions et changements de sortie, et garde le lecteur (et donc l'écran
+    /// verrouillé) en accord avec ce que fait vraiment le son.
+    ///
+    /// Sans ça, après une interruption (souvent : AirPods qui passent sur le Mac ou l'iPad puis
+    /// reviennent), la sortie son reste arrêtée alors que 555 se croit en lecture : la session
+    /// audio est inactive et iOS retire 555 de l'écran verrouillé.
+    pub fn follow_session(controller: std::sync::Arc<yato_core::Controller>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        unsafe { observe(tx) };
+        tauri::async_runtime::spawn(async move {
+            // Pause décidée par une interruption (et non par l'utilisateur) : la reprise
+            // proposée par le système ne relance que celle-ci.
+            let mut paused_by_system = false;
+            while let Some(event) = rx.recv().await {
+                let playing = controller.snapshot().status == yato_core::Status::Playing;
+                match event {
+                    SessionEvent::Interrupted => {
+                        controller.output_interrupted();
+                        if playing {
+                            let _ = controller.toggle().await;
+                            paused_by_system = true;
+                        }
+                    }
+                    SessionEvent::InterruptionEnded { resume } => {
+                        crate::ios_audio_session();
+                        if resume && paused_by_system && !playing {
+                            let _ = controller.toggle().await;
+                        }
+                        paused_by_system = false;
+                    }
+                    SessionEvent::HeadphonesGone => {
+                        if playing {
+                            let _ = controller.toggle().await;
+                        }
+                        paused_by_system = false;
+                    }
+                    SessionEvent::ServicesReset => {
+                        controller.output_interrupted();
+                        crate::ios_audio_session();
+                        if playing {
+                            // Pause puis lecture : la sortie est rouverte au passage.
+                            let _ = controller.toggle().await;
+                            let _ = controller.toggle().await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    unsafe fn number_in(notification: *mut AnyObject, key: *mut AnyObject) -> Option<usize> {
+        unsafe {
+            if notification.is_null() || key.is_null() {
+                return None;
+            }
+            let info: *mut AnyObject = msg_send![&*notification, userInfo];
+            if info.is_null() {
+                return None;
+            }
+            let value: *mut AnyObject = msg_send![&*info, objectForKey: key];
+            if value.is_null() {
+                return None;
+            }
+            Some(msg_send![&*value, unsignedIntegerValue])
+        }
+    }
+
+    unsafe fn observe(tx: UnboundedSender<SessionEvent>) {
+        unsafe {
+            let Some(center_class) = class(c"NSNotificationCenter") else { return };
+            let center: *mut AnyObject = msg_send![center_class, defaultCenter];
+            if center.is_null() {
+                return;
+            }
+            let listen = |name: *mut AnyObject, read: fn(*mut AnyObject) -> Option<SessionEvent>| {
+                if name.is_null() {
+                    return;
+                }
+                let tx = tx.clone();
+                let block = RcBlock::new(move |n: *mut AnyObject| {
+                    if let Some(event) = read(n) {
+                        let _ = tx.send(event);
+                    }
+                });
+                // Gardé par le centre de notifications pour toute la vie de l'appli.
+                let _: *mut AnyObject = msg_send![
+                    &*center,
+                    addObserverForName: name,
+                    object: std::ptr::null_mut::<AnyObject>(),
+                    queue: std::ptr::null_mut::<AnyObject>(),
+                    usingBlock: &*block
+                ];
+            };
+            listen(AVAudioSessionInterruptionNotification, |n| {
+                if number_in(n, AVAudioSessionInterruptionTypeKey)? == INTERRUPTION_BEGAN {
+                    Some(SessionEvent::Interrupted)
+                } else {
+                    let options = number_in(n, AVAudioSessionInterruptionOptionKey).unwrap_or(0);
+                    Some(SessionEvent::InterruptionEnded { resume: options & SHOULD_RESUME != 0 })
+                }
+            });
+            listen(AVAudioSessionRouteChangeNotification, |n| {
+                (number_in(n, AVAudioSessionRouteChangeReasonKey)? == OLD_DEVICE_UNAVAILABLE).then_some(SessionEvent::HeadphonesGone)
+            });
+            listen(AVAudioSessionMediaServicesWereResetNotification, |_| Some(SessionEvent::ServicesReset));
         }
     }
 

@@ -294,6 +294,9 @@ pub struct Controller {
     speed: std::sync::atomic::AtomicU32,
     /// Appareil de sortie (haut-parleurs, casque…).
     output: Output,
+    /// Téléphone : le système a coupé la sortie (appel, Siri, AirPods passés sur un autre
+    /// appareil). Elle est rouverte au prochain lancement du son.
+    output_lost: std::sync::atomic::AtomicBool,
 }
 
 impl Controller {
@@ -331,6 +334,7 @@ impl Controller {
             clocks: Default::default(),
             speed: std::sync::atomic::AtomicU32::new(1f32.to_bits()),
             output,
+            output_lost: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -339,6 +343,19 @@ impl Controller {
     /// du runtime async.
     pub fn set_output(&self, id: Option<String>) -> Result<()> {
         self.output.set(id)
+    }
+
+    /// Téléphone : le système vient de couper la sortie son (interruption). Elle sera
+    /// rouverte, neuve, à la prochaine reprise de la lecture.
+    pub fn output_interrupted(&self) {
+        self.output_lost.store(true, Ordering::SeqCst);
+    }
+
+    /// Rouvre la sortie si le système l'a coupée entre-temps.
+    fn revive_output(&self) {
+        if self.output_lost.swap(false, Ordering::SeqCst) {
+            self.output.reopen();
+        }
     }
 
     /// Sortie qui joue en ce moment (identifiant).
@@ -660,6 +677,7 @@ impl Controller {
             player.stop();
             return Ok(stale);
         }
+        self.revive_output();
         player.play();
         crate::timing::step(&format!("lecteur : « {} » lancé (total depuis le clic)", track.title), t0);
         Ok(Opened { duration, start })
@@ -676,6 +694,7 @@ impl Controller {
                 self.state.lock().status = Status::Paused;
             }
             Status::Paused => {
+                self.revive_output();
                 self.player().play();
                 self.state.lock().status = Status::Playing;
             }

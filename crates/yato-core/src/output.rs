@@ -74,6 +74,9 @@ const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 enum Cmd {
     /// Sortie voulue (`None` : celle du système) ; répond une fois la sortie ouverte.
     Use(Option<String>, mpsc::Sender<std::result::Result<(), String>>),
+    /// Ferme et rouvre la sortie actuelle (téléphone : après une interruption du système, qui
+    /// laisse l'ancienne arrêtée pour de bon).
+    Reopen,
 }
 
 /// Sortie audio ouverte, et de quoi en changer.
@@ -119,6 +122,11 @@ impl Output {
         answer.recv().map_err(|e| Error::Audio(e.to_string()))?.map_err(Error::Audio)
     }
 
+    /// Rouvre la sortie, sans attendre.
+    pub(crate) fn reopen(&self) {
+        let _ = self.tx.lock().send(Cmd::Reopen);
+    }
+
     pub(crate) fn active(&self) -> Option<String> {
         self.active.lock().clone()
     }
@@ -145,6 +153,13 @@ fn run(rx: mpsc::Receiver<Cmd>, mut current: Option<Sink>, source: &Arc<Mutex<Mi
                 wanted = id;
                 failed = None;
                 Some(reply)
+            }
+            Ok(Cmd::Reopen) => {
+                // L'ancienne d'abord, comme pour un changement de sortie.
+                drop(current.take());
+                current = open_sink(target_id(wanted.as_deref()).as_deref()).map(|s| attach(s, source)).ok();
+                *shown.lock() = current.as_ref().map(|c| c.1.clone());
+                continue;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Téléphone : une seule sortie, gérée par le système.
