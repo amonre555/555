@@ -43,8 +43,9 @@ pub fn spawn(hwnd: Option<*mut c_void>, cover_dir: PathBuf, controller: Arc<Cont
     // Apple le demande (on y est : appelé pendant le démarrage de l'appli).
     #[cfg(target_os = "ios")]
     let attached = ios::Controls::attach(events_tx);
+    let gate = Arc::new(Gate::default());
     #[cfg(target_os = "ios")]
-    ios::follow_session(controller.clone());
+    ios::follow_session(controller.clone(), gate.clone());
 
     std::thread::Builder::new()
         .name("yato-media-controls".into())
@@ -69,6 +70,12 @@ pub fn spawn(hwnd: Option<*mut c_void>, cover_dir: PathBuf, controller: Arc<Cont
     // Commandes de l'utilisateur → contrôleur.
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events_rx.recv().await {
+            let _turn = gate.turn.lock().await;
+            // Écouteurs retirés : iOS envoie aussi « lecture / pause », qui relancerait le son
+            // sur le haut-parleur juste après notre pause.
+            if matches!(event, MediaControlEvent::Toggle | MediaControlEvent::Play) && gate.just_lost_headphones() {
+                continue;
+            }
             let snap = controller.snapshot();
             let _ = match event {
                 MediaControlEvent::Toggle => controller.toggle().await,
@@ -90,6 +97,21 @@ pub fn spawn(hwnd: Option<*mut c_void>, cover_dir: PathBuf, controller: Arc<Cont
         }
     });
     Some(tx)
+}
+
+/// Commandes de l'utilisateur et événements du système (iPhone) traités un par un : deux
+/// « lecture / pause » presque simultanés ne s'annulent pas.
+#[derive(Default)]
+struct Gate {
+    turn: tokio::sync::Mutex<()>,
+    /// Moment où les écouteurs ont disparu (retirés des oreilles, débranchés, rangés).
+    headphones_lost: parking_lot::Mutex<Option<std::time::Instant>>,
+}
+
+impl Gate {
+    fn just_lost_headphones(&self) -> bool {
+        self.headphones_lost.lock().is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+    }
 }
 
 fn offset(pos: f64, dir: SeekDirection, d: Duration) -> f64 {
@@ -386,6 +408,11 @@ mod ios {
         static AVAudioSessionInterruptionTypeKey: *mut AnyObject;
         static AVAudioSessionInterruptionOptionKey: *mut AnyObject;
         static AVAudioSessionRouteChangeReasonKey: *mut AnyObject;
+        static AVAudioSessionRouteChangePreviousRouteKey: *mut AnyObject;
+        static AVAudioSessionPortHeadphones: *mut AnyObject;
+        static AVAudioSessionPortBluetoothA2DP: *mut AnyObject;
+        static AVAudioSessionPortBluetoothLE: *mut AnyObject;
+        static AVAudioSessionPortBluetoothHFP: *mut AnyObject;
     }
     const INTERRUPTION_BEGAN: usize = 1;
     const SHOULD_RESUME: usize = 1;
@@ -397,7 +424,7 @@ mod ios {
     /// Sans ça, après une interruption (souvent : AirPods qui passent sur le Mac ou l'iPad puis
     /// reviennent), la sortie son reste arrêtée alors que 555 se croit en lecture : la session
     /// audio est inactive et iOS retire 555 de l'écran verrouillé.
-    pub fn follow_session(controller: std::sync::Arc<yato_core::Controller>) {
+    pub(super) fn follow_session(controller: std::sync::Arc<yato_core::Controller>, gate: std::sync::Arc<super::Gate>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         unsafe { observe(tx) };
         tauri::async_runtime::spawn(async move {
@@ -405,6 +432,7 @@ mod ios {
             // proposée par le système ne relance que celle-ci.
             let mut paused_by_system = false;
             while let Some(event) = rx.recv().await {
+                let _turn = gate.turn.lock().await;
                 let playing = controller.snapshot().status == yato_core::Status::Playing;
                 match event {
                     SessionEvent::Interrupted => {
@@ -422,6 +450,7 @@ mod ios {
                         paused_by_system = false;
                     }
                     SessionEvent::HeadphonesGone => {
+                        *gate.headphones_lost.lock() = Some(std::time::Instant::now());
                         if playing {
                             let _ = controller.toggle().await;
                         }
@@ -455,6 +484,60 @@ mod ios {
                 return None;
             }
             Some(msg_send![&*value, unsignedIntegerValue])
+        }
+    }
+
+    unsafe fn object_in(notification: *mut AnyObject, key: *mut AnyObject) -> *mut AnyObject {
+        unsafe {
+            if notification.is_null() || key.is_null() {
+                return std::ptr::null_mut();
+            }
+            let info: *mut AnyObject = msg_send![&*notification, userInfo];
+            if info.is_null() {
+                return std::ptr::null_mut();
+            }
+            msg_send![&*info, objectForKey: key]
+        }
+    }
+
+    unsafe fn current_route() -> *mut AnyObject {
+        unsafe {
+            let Some(cls) = class(c"AVAudioSession") else { return std::ptr::null_mut() };
+            let session: *mut AnyObject = msg_send![cls, sharedInstance];
+            if session.is_null() {
+                return std::ptr::null_mut();
+            }
+            msg_send![&*session, currentRoute]
+        }
+    }
+
+    /// La sortie (AVAudioSessionRouteDescription) passe-t-elle par un casque ou des écouteurs
+    /// (filaires, AirPods, Bluetooth) ?
+    unsafe fn has_headphones(route: *mut AnyObject) -> bool {
+        unsafe {
+            if route.is_null() {
+                return false;
+            }
+            let outputs: *mut AnyObject = msg_send![&*route, outputs];
+            if outputs.is_null() {
+                return false;
+            }
+            let count: usize = msg_send![&*outputs, count];
+            let kinds = [
+                AVAudioSessionPortHeadphones,
+                AVAudioSessionPortBluetoothA2DP,
+                AVAudioSessionPortBluetoothLE,
+                AVAudioSessionPortBluetoothHFP,
+            ];
+            (0..count).any(|i| {
+                let port: *mut AnyObject = msg_send![&*outputs, objectAtIndex: i];
+                let kind: *mut AnyObject = if port.is_null() { std::ptr::null_mut() } else { msg_send![&*port, portType] };
+                !kind.is_null()
+                    && kinds.iter().any(|k| {
+                        let same: Bool = msg_send![&*kind, isEqualToString: *k];
+                        !k.is_null() && same.as_bool()
+                    })
+            })
         }
     }
 
@@ -493,7 +576,12 @@ mod ios {
                 }
             });
             listen(AVAudioSessionRouteChangeNotification, |n| {
-                (number_in(n, AVAudioSessionRouteChangeReasonKey)? == OLD_DEVICE_UNAVAILABLE).then_some(SessionEvent::HeadphonesGone)
+                // La raison donnée par iOS ne suffit pas toujours (AirPods retirés des oreilles) :
+                // on compare aussi la sortie d'avant et celle de maintenant.
+                let reason_lost = number_in(n, AVAudioSessionRouteChangeReasonKey) == Some(OLD_DEVICE_UNAVAILABLE);
+                let before = has_headphones(object_in(n, AVAudioSessionRouteChangePreviousRouteKey));
+                let now = has_headphones(current_route());
+                (reason_lost || (before && !now)).then_some(SessionEvent::HeadphonesGone)
             });
             listen(AVAudioSessionMediaServicesWereResetNotification, |_| Some(SessionEvent::ServicesReset));
         }
