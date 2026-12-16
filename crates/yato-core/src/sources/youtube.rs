@@ -24,7 +24,7 @@ use rustypipe::{
     param::Country,
 };
 
-use crate::{ArtistRef, Error, Location, MusicSource, Result, StreamData, Track, stream::Download, ytdlp::YtDlp};
+use crate::{ArtistRef, Error, Location, MusicSource, Result, StreamData, Track, stream::{Download, Renew}, ytdlp::YtDlp};
 
 /// Nombre de morceaux gardés en mémoire (un morceau ≈ 3 à 8 Mo).
 const CACHE_TRACKS: usize = 8;
@@ -184,7 +184,9 @@ impl YouTubeMusicSource {
         let this_direct = self.direct_known(id);
         let (rp, dl, vid, client) = (self.rp.clone(), download.clone(), id.to_owned(), self.ytdlp.client().clone());
         let direct = self.direct.clone();
+        let reserved = download.reserve();
         tokio::spawn(async move {
+            let _reserved = reserved;
             let found = match this_direct {
                 Some(d) => {
                     crate::timing::step("flux direct : adresse déjà connue", Instant::now());
@@ -210,7 +212,13 @@ impl YouTubeMusicSource {
                 .await
                 .ok_or_else(|| Error::Other(format!("YouTube: no audio stream for {id}")))?,
         };
-        let download = Download::direct(client, &url, size);
+        // Adresse refusée en cours de route (expirée, changement de réseau…) : on en redemande une.
+        let (rp, http, direct, vid) = (self.rp.clone(), client.clone(), self.direct.clone(), id.to_owned());
+        let renew: Renew = Arc::new(move || {
+            let (rp, http, direct, vid) = (rp.clone(), http.clone(), direct.clone(), vid.clone());
+            Box::pin(async move { fetch_direct(&rp, &http, &direct, &vid).await })
+        });
+        let download = Download::direct(client, &url, size, Some(renew));
         self.remember(id, download.clone());
         Ok(download)
     }

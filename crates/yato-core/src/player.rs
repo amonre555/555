@@ -33,7 +33,7 @@ use crate::{
     Error, Result, SourceRegistry, StreamData, Track,
     fx::{Clock, Fx, FxSettings, FxSource},
     output::Output,
-    stream::Download,
+    stream::{Download, StreamHandle},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -89,6 +89,41 @@ pub struct QueueItem {
 /// Nombre de morceaux de la suite de la liste envoyés à l'interface.
 pub const UPCOMING_MAX: usize = 30;
 
+/// Rechargements d'affilée d'un morceau dont le son s'est coupé, avant d'afficher une erreur.
+const RECOVER_MAX: u32 = 3;
+/// Une coupure plus loin que ça (en secondes) après la précédente est une nouvelle panne : on
+/// recommence à compter.
+const RECOVER_RESET: f64 = 10.0;
+
+/// Pourquoi le son d'un morceau s'est arrêté (voir [`end_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Vraie fin : on passe à la suite.
+    Natural,
+    /// Coupé avant la fin : on recharge le morceau au même endroit.
+    Cut,
+    /// Coupé, et les rechargements n'y changent rien : erreur affichée, sans passer à la suite.
+    Dead,
+}
+
+/// Le lecteur ne dit pas pourquoi il n'a plus de son : fin du morceau, ou téléchargement coupé.
+///
+/// `broken` : le décodeur a buté sur des données qui n'arriveront pas. `expected` : durée lue
+/// dans le flux (`None` pour un fichier local, dont la durée annoncée est parfois fausse).
+/// `tries` : rechargements déjà faits à cet endroit.
+fn end_kind(broken: bool, position: f64, expected: Option<f64>, tries: u32) -> End {
+    let left = expected.map(|d| d - position);
+    if left.is_some_and(|l| l <= 2.0) {
+        return End::Natural;
+    }
+    if broken {
+        return if tries < RECOVER_MAX { End::Cut } else { End::Dead };
+    }
+    // Données toutes reçues mais son arrêté bien trop tôt (flux abîmé) : un seul nouvel essai,
+    // puis on passe à la suite, pour ne pas rester bloqué sur un fichier défectueux.
+    if tries == 0 && left.is_some_and(|l| l > 10.0) { End::Cut } else { End::Natural }
+}
+
 /// Morceau à lancer : un de la liste, le premier de la file d'attente, ou celui en cours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
@@ -141,6 +176,13 @@ struct State {
     next_key: u64,
     /// Morceau de la file d'attente en cours (il n'est pas dans `queue`).
     queued: Option<Track>,
+    /// Durée lue dans le flux en cours (`None` : fichier local, ou durée inconnue).
+    expected: Option<f64>,
+    /// Rechargements d'affilée après une coupure, et position du dernier.
+    recoveries: u32,
+    recovered_at: f64,
+    /// Saut en cours : s'il échoue (réseau coupé), c'est là qu'il faudra recharger.
+    seeking_to: Option<f64>,
 }
 
 impl State {
@@ -277,6 +319,11 @@ pub const WARM_MAX: usize = 8;
 
 pub struct Controller {
     players: [rodio::Player; 2],
+    /// Flux que chaque lecteur est en train de lire.
+    streams: [Mutex<Option<StreamHandle>>; 2],
+    /// Pris pour confier un morceau à un lecteur ou l'arrêter : un chargement dépassé ne peut
+    /// pas se glisser entre les deux. Se prend après `state`, jamais avant.
+    launch: Mutex<()>,
     /// Lecteur qui joue le morceau en cours (0 ou 1).
     active: AtomicUsize,
     sources: Arc<SourceRegistry>,
@@ -303,6 +350,8 @@ impl Controller {
         players[0].set_volume(perceptual(volume));
         Ok(Arc::new(Self {
             players,
+            streams: Default::default(),
+            launch: Mutex::new(()),
             active: AtomicUsize::new(0),
             sources,
             client,
@@ -324,6 +373,10 @@ impl Controller {
                 up_next: Vec::new(),
                 next_key: 0,
                 queued: None,
+                expected: None,
+                recoveries: 0,
+                recovered_at: 0.0,
+                seeking_to: None,
             }),
             generation: AtomicU64::new(0),
             fade_generation: AtomicU64::new(0),
@@ -517,6 +570,40 @@ impl Controller {
         }
     }
 
+    /// Arrête le lecteur `slot`, même s'il attend des données du réseau (sinon le fil audio
+    /// resterait bloqué, et le morceau suivant avec lui).
+    fn silence(&self, slot: usize) {
+        self.silence_for(slot, None);
+    }
+
+    /// Comme [`Controller::silence`] ; avec `generation`, ne fait rien si un chargement plus
+    /// récent a pris la place (c'est son morceau à lui qui joue).
+    fn silence_for(&self, slot: usize, generation: Option<u64>) {
+        let _launch = self.launch.lock();
+        if generation.is_some_and(|g| self.generation.load(Ordering::SeqCst) != g) {
+            return;
+        }
+        self.players[slot].stop();
+        if let Some(stream) = self.streams[slot].lock().take() {
+            stream.abort();
+        }
+    }
+
+    /// Confie un morceau prêt au lecteur `slot` et le lance, sauf si un chargement plus récent
+    /// a pris la place.
+    fn launch<S>(&self, source: S, stream: Option<StreamHandle>, slot: usize, generation: u64)
+    where
+        S: Source + Send + 'static,
+    {
+        let _launch = self.launch.lock();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        *self.streams[slot].lock() = stream;
+        self.players[slot].append(FxSource::new(source, self.fx.clone(), self.clocks[slot].clone()));
+        self.players[slot].play();
+    }
+
     /// Arrête le fondu en cours : le morceau qui s'éteignait s'arrête, le nouveau passe au
     /// volume normal.
     fn cancel_fade(&self) {
@@ -524,7 +611,7 @@ impl Controller {
         let mut st = self.state.lock();
         if st.fading {
             st.fading = false;
-            self.players[1 - self.active()].stop();
+            self.silence(1 - self.active());
         }
         self.player().set_volume(perceptual(st.volume));
     }
@@ -535,32 +622,61 @@ impl Controller {
 
     /// Charge le morceau `target` et le lance à `start` secondes (au début si `None`).
     async fn load_from(&self, target: Target, start: Option<f64>) -> Result<()> {
-        self.cancel_fade();
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let track = {
+        let (track, generation) = {
             let mut st = self.state.lock();
-            let Some(track) = st.track_of(target) else {
-                return Err(Error::Other("track not found in the queue".into()));
-            };
-            st.commit(target, track.clone());
-            st.status = Status::Loading;
-            st.duration = track.duration;
-            st.error = None;
-            st.resume_at = start;
-            st.offset = 0.0;
-            st.no_fade_for = None;
-            track
+            self.begin_load(&mut st, target, start)?
         };
-        self.player().stop();
+        self.finish_load(track, generation, 0).await
+    }
 
+    /// `target` devient le morceau en cours, « en chargement ». Fait d'un bloc sous le verrou de
+    /// l'état : [`Controller::tick`] ne peut pas prendre l'arrêt de l'ancien pour une fin.
+    fn begin_load(&self, st: &mut State, target: Target, start: Option<f64>) -> Result<(Track, u64)> {
+        let Some(track) = st.track_of(target) else {
+            return Err(Error::Other("track not found in the queue".into()));
+        };
+        st.commit(target, track.clone());
+        st.status = Status::Loading;
+        st.duration = track.duration;
+        st.error = None;
+        st.resume_at = start;
+        st.offset = 0.0;
+        st.no_fade_for = None;
+        st.expected = None;
+        st.recoveries = 0;
+        st.seeking_to = None;
+        Ok((track, self.generation.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+
+    /// Suite de [`Controller::begin_load`]. `retries` : nouveaux essais si le chargement échoue
+    /// (après une coupure, le réseau n'est pas forcément déjà revenu).
+    async fn finish_load(&self, track: Track, generation: u64, retries: u32) -> Result<()> {
+        self.cancel_fade();
         let slot = self.active();
-        match self.open(&track, generation, slot, true).await {
+        self.silence_for(slot, Some(generation));
+
+        let is_current = || self.generation.load(Ordering::SeqCst) == generation;
+        let mut tries = 0;
+        let opened = loop {
+            match self.open(&track, generation, slot, true).await {
+                Err(_) if tries < retries && is_current() => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_secs(1 << tries)).await;
+                    if !is_current() {
+                        return Ok(());
+                    }
+                }
+                r => break r,
+            }
+        };
+        let mut st = self.state.lock();
+        match opened {
             Ok(opened) => {
-                if self.generation.load(Ordering::SeqCst) == generation {
-                    let mut st = self.state.lock();
+                if is_current() {
                     st.status = Status::Playing;
                     st.resume_at = None;
                     st.offset = opened.start;
+                    st.expected = opened.expected();
                     if let Some(d) = opened.duration {
                         st.duration = Some(d.as_secs_f64());
                     }
@@ -569,8 +685,7 @@ impl Controller {
                 Ok(())
             }
             Err(e) => {
-                if self.generation.load(Ordering::SeqCst) == generation {
-                    let mut st = self.state.lock();
+                if is_current() {
                     st.status = Status::Error;
                     st.error = Some(e.to_string());
                 }
@@ -591,14 +706,13 @@ impl Controller {
         let data = self.sources.get(&track.source)?.resolve(track).await?;
         crate::timing::step("lecteur : source résolue", t0);
         let is_current = || self.generation.load(Ordering::SeqCst) == generation;
-        let player = &self.players[slot];
-        let stale = Opened { duration: None, start: 0.0 };
+        let stale = Opened { duration: None, start: 0.0, streamed: false };
         // Relue juste avant de construire le décodeur, puis encore après : un saut demandé pendant
         // le chargement doit l'emporter.
         let asked = || if resume { self.state.lock().resume_at.filter(|&p| p > 1.0) } else { None };
 
         // Construire le décodeur peut lire le début du fichier : on le fait hors du thread async.
-        let (duration, start) = match data {
+        let (duration, start, streamed) = match data {
             StreamData::File(path) => {
                 let start = asked();
                 let (decoder, started) = tokio::task::spawn_blocking(move || decode_file(&path).map(|d| seek_to(d, start)))
@@ -609,8 +723,8 @@ impl Controller {
                 }
                 let (decoder, started) = reseek(decoder, started, start, asked()).await?;
                 let d = decoder.total_duration();
-                player.append(FxSource::new(decoder, self.fx.clone(), self.clocks[slot].clone()));
-                (d, started)
+                self.launch(decoder, None, slot, generation);
+                (d, started, false)
             }
             StreamData::Http { .. } | StreamData::Buffered { .. } => {
                 let (download, hint) = match data {
@@ -621,6 +735,7 @@ impl Controller {
                     StreamData::File(_) => unreachable!(),
                 };
                 let reader = download.reader().await?;
+                let stream = reader.handle();
                 if !is_current() {
                     return Ok(stale);
                 }
@@ -652,17 +767,19 @@ impl Controller {
                 }
                 let (decoder, started) = reseek(decoder, started, start, asked()).await?;
                 let d = decoder.total_duration();
-                player.append(FxSource::new(decoder, self.fx.clone(), self.clocks[slot].clone()));
-                (d, started)
+                // Coupé pendant l'ouverture : le décodeur serait revenu au début du morceau.
+                if stream.broken() {
+                    return Err(Error::Other("the download was interrupted".into()));
+                }
+                self.launch(decoder, Some(stream), slot, generation);
+                (d, started, true)
             }
         };
         if !is_current() {
-            player.stop();
             return Ok(stale);
         }
-        player.play();
         crate::timing::step(&format!("lecteur : « {} » lancé (total depuis le clic)", track.title), t0);
-        Ok(Opened { duration, start })
+        Ok(Opened { duration, start, streamed })
     }
 
     pub async fn toggle(&self) -> Result<()> {
@@ -670,10 +787,13 @@ impl Controller {
         match status {
             Status::Playing => {
                 // Annule aussi un fondu en préparation : en arrivant, il relancerait le son.
-                self.generation.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut st = self.state.lock();
+                    st.status = Status::Paused;
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                }
                 self.cancel_fade();
                 self.player().pause();
-                self.state.lock().status = Status::Paused;
             }
             Status::Paused => {
                 self.player().play();
@@ -742,10 +862,14 @@ impl Controller {
     }
 
     pub fn stop(&self) {
+        {
+            // D'abord l'état : sinon `tick` pourrait prendre cet arrêt pour une fin de morceau.
+            let mut st = self.state.lock();
+            st.status = Status::Idle;
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
         self.cancel_fade();
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.player().stop();
-        self.state.lock().status = Status::Idle;
+        self.silence(self.active());
     }
 
     pub fn seek(&self, seconds: f64) -> Result<()> {
@@ -760,14 +884,24 @@ impl Controller {
             }
         }
         self.cancel_fade();
+        self.state.lock().seeking_to = Some(seconds.max(0.0));
         // Le changement de vitesse de rodio multiplie la position demandée par la vitesse
         // (il la prend pour du temps écoulé) : on la divise d'abord, pour que le décodeur
         // arrive bien à `seconds` dans le morceau.
-        self.player()
-            .try_seek(Duration::from_secs_f64(seconds.max(0.0) / f64::from(self.speed())))
-            .map_err(|e| Error::Decode(e.to_string()))?;
+        let slot = self.active();
+        let sought = self.players[slot].try_seek(Duration::from_secs_f64(seconds.max(0.0) / f64::from(self.speed())));
+        if let Err(e) = sought {
+            // Réseau coupé : `tick` rechargera le morceau à l'endroit demandé. Sinon, la lecture
+            // continue où elle était.
+            if !self.streams[slot].lock().as_ref().is_some_and(StreamHandle::broken) {
+                self.state.lock().seeking_to = None;
+            }
+            return Err(Error::Decode(e.to_string()));
+        }
         // Après un saut, la position compte depuis le début du morceau.
-        self.state.lock().offset = 0.0;
+        let mut st = self.state.lock();
+        st.offset = 0.0;
+        st.seeking_to = None;
         Ok(())
     }
 
@@ -786,22 +920,24 @@ impl Controller {
     pub async fn tick(self: &Arc<Self>) {
         enum Action {
             Ended,
-            Fade(Target),
+            Reload(Track, u64, Duration),
+            Fade(Target, u64),
         }
         let action = {
             let mut st = self.state.lock();
             if st.status != Status::Playing || st.fading {
                 None
             } else if self.player().empty() {
-                st.status = Status::Idle;
-                Some(Action::Ended)
+                self.on_silence(&mut st).map_or(Some(Action::Ended), |reload| {
+                    reload.map(|(track, generation, wait)| Action::Reload(track, generation, wait))
+                })
             } else if st.crossfade > 0.0 && st.repeat != Repeat::One {
                 let remaining = st.duration.map(|d| d - self.position(&st));
                 let long_enough = st.duration.is_some_and(|d| d > st.crossfade * 3.0);
                 match (remaining, st.next_target(st.repeat == Repeat::All)) {
                     (Some(r), Some(n)) if long_enough && r <= st.crossfade && st.no_fade_for != Some(n) => {
                         st.fading = true;
-                        Some(Action::Fade(n))
+                        Some(Action::Fade(n, self.generation.fetch_add(1, Ordering::SeqCst) + 1))
                     }
                     _ => None,
                 }
@@ -813,57 +949,101 @@ impl Controller {
             Some(Action::Ended) => {
                 let _ = self.advance().await;
             }
-            Some(Action::Fade(next)) => self.crossfade_to(next).await,
+            Some(Action::Reload(track, generation, wait)) => {
+                // À part : recharger peut prendre du temps, et `tick` doit continuer à tourner.
+                let this = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    let _ = this.finish_load(track, generation, RECOVER_MAX - 1).await;
+                });
+            }
+            Some(Action::Fade(next, generation)) => self.crossfade_to(next, generation).await,
             None => {}
+        }
+    }
+
+    /// Le lecteur n'a plus de son. `None` : le morceau est fini. `Some(Some(…))` : il a été
+    /// coupé, à recharger (morceau, génération, attente avant d'essayer). `Some(None)` : coupé pour de
+    /// bon, l'erreur est affichée et « lecture » réessaiera au même endroit.
+    #[allow(clippy::type_complexity)]
+    fn on_silence(&self, st: &mut State) -> Option<Option<(Track, u64, Duration)>> {
+        let broken = self.streams[self.active()].lock().as_ref().is_some_and(StreamHandle::broken);
+        let position = match st.seeking_to.take() {
+            Some(p) if broken => p,
+            _ => self.position(st),
+        };
+        let tries = if (position - st.recovered_at).abs() > RECOVER_RESET { 0 } else { st.recoveries };
+        match end_kind(broken, position, st.expected, tries) {
+            End::Natural => {
+                st.status = Status::Idle;
+                None
+            }
+            End::Cut => {
+                crate::timing::step(&format!("lecteur : son coupé à {position:.1} s, rechargement"), std::time::Instant::now());
+                let (duration, loaded) = (st.duration, self.begin_load(st, Target::Current, Some(position)));
+                let (track, generation) = loaded.ok()?;
+                st.duration = duration.or(st.duration);
+                st.recoveries = tries + 1;
+                st.recovered_at = position;
+                // Tout de suite la première fois, puis en laissant au réseau le temps de revenir.
+                let wait = if tries == 0 { Duration::ZERO } else { Duration::from_secs(1 << (tries + 1)) };
+                Some(Some((track, generation, wait)))
+            }
+            End::Dead => {
+                st.status = Status::Error;
+                st.error = Some("the download was interrupted".into());
+                st.resume_at = Some(position);
+                Some(None)
+            }
         }
     }
 
     /// Fondu enchaîné : le morceau `next` démarre sur l'autre lecteur, monte pendant que
     /// l'actuel baisse (courbes à puissance constante : le volume perçu ne creuse pas), puis
     /// l'ancien s'arrête. Il devient aussitôt « le morceau en cours ».
-    async fn crossfade_to(self: &Arc<Self>, next: Target) {
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    async fn crossfade_to(self: &Arc<Self>, next: Target, generation: u64) {
         let (from, to) = (self.active(), 1 - self.active());
         let Some(track) = self.state.lock().track_of(next) else {
             self.state.lock().fading = false;
             return;
         };
-        self.players[to].stop();
+        self.silence_for(to, Some(generation));
         self.players[to].set_volume(0.0);
 
         let opened = self.open(&track, generation, to, false).await;
         // Vérifié sous le verrou de l'état : une pause ne peut pas se glisser avant qu'on le modifie.
         let mut st = self.state.lock();
         if self.generation.load(Ordering::SeqCst) != generation {
-            // L'utilisateur a changé de morceau ou mis en pause entre-temps.
-            if self.active() == from {
-                self.players[to].stop();
-            }
+            // L'utilisateur a changé de morceau ou mis en pause entre-temps : `cancel_fade` a
+            // déjà arrêté ce lecteur.
             return;
         }
-        let duration = match opened {
-            Ok(o) => o.duration,
+        let opened = match opened {
+            Ok(o) => o,
             Err(_) => {
                 st.fading = false;
                 st.no_fade_for = Some(next);
                 return;
             }
         };
-        let seconds = {
+        let (seconds, fade) = {
             self.active.store(to, Ordering::SeqCst);
             st.commit(next, track.clone());
             st.offset = 0.0;
-            st.duration = duration.map(|d| d.as_secs_f64()).or(track.duration);
+            st.duration = opened.duration.map(|d| d.as_secs_f64()).or(track.duration);
+            st.expected = opened.expected();
+            st.recoveries = 0;
+            st.seeking_to = None;
             st.status = Status::Playing;
             st.error = None;
             st.no_fade_for = None;
             self.prefetch_next(&st);
+            let fade = self.fade_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let seconds = st.crossfade.max(0.5);
             drop(st);
-            seconds
+            (seconds, fade)
         };
 
-        let fade = self.fade_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let this = self.clone();
         tokio::spawn(async move {
             const STEP: Duration = Duration::from_millis(30);
@@ -882,7 +1062,7 @@ impl Controller {
             let mut st = this.state.lock();
             if this.fade_generation.load(Ordering::SeqCst) == fade {
                 st.fading = false;
-                this.players[from].stop();
+                this.silence(from);
                 this.players[to].set_volume(perceptual(st.volume));
             }
         });
@@ -952,6 +1132,15 @@ struct Opened {
     duration: Option<Duration>,
     /// Position de départ, en secondes.
     start: f64,
+    /// Lu depuis le réseau (et non un fichier local).
+    streamed: bool,
+}
+
+impl Opened {
+    /// Durée à laquelle comparer la position quand le son s'arrête (voir [`end_kind`]).
+    fn expected(&self) -> Option<f64> {
+        self.duration.filter(|_| self.streamed).map(|d| d.as_secs_f64())
+    }
 }
 
 /// Avance le décodeur à `start` secondes. Renvoie la position de départ (0 si l'avance échoue :
@@ -1004,7 +1193,8 @@ mod tests {
         let mut st = State {
             queue: (0..len).map(track).collect(), index: Some(index), status: Status::Idle, volume: 1.0, duration: None,
             error: None, shuffle, repeat: Repeat::Off, order: Vec::new(), resume_at: None, offset: 0.0, crossfade: 0.0, fading: false,
-            no_fade_for: None, up_next: Vec::new(), next_key: 0, queued: None,
+            no_fade_for: None, up_next: Vec::new(), next_key: 0, queued: None, expected: None, recoveries: 0, recovered_at: 0.0,
+            seeking_to: None,
         };
         st.rebuild_order();
         st
@@ -1076,6 +1266,23 @@ mod tests {
         assert!(expected.is_some());
         st.repeat = Repeat::All;
         assert_eq!(st.upcoming(100).len(), 19);
+    }
+
+    #[test]
+    fn a_cut_song_is_reloaded_not_skipped() {
+        let d = Some(200.0);
+        assert_eq!(end_kind(true, 63.0, d, 0), End::Cut);
+        assert_eq!(end_kind(true, 63.0, None, 0), End::Cut);
+        assert_eq!(end_kind(true, 63.0, d, RECOVER_MAX), End::Dead);
+        // Il ne manquait que la toute fin.
+        assert_eq!(end_kind(true, 199.0, d, 0), End::Natural);
+        // Vraie fin, durée exacte, approximative ou inconnue (fichier local).
+        assert_eq!(end_kind(false, 200.0, d, 0), End::Natural);
+        assert_eq!(end_kind(false, 195.0, d, 0), End::Natural);
+        assert_eq!(end_kind(false, 63.0, None, 0), End::Natural);
+        // Flux abîmé : un essai, pas une boucle.
+        assert_eq!(end_kind(false, 63.0, d, 0), End::Cut);
+        assert_eq!(end_kind(false, 63.0, d, 1), End::Natural);
     }
 
     #[test]

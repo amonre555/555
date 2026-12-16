@@ -2,6 +2,14 @@
 
 What's new in 555, version by version. The latest is at the top.
 
+## Unreleased
+
+### Fixes
+
+- Songs no longer skip to the next one by themselves when the connection drops or YouTube cuts the download. 555 now resumes the download, or reloads the song where it stopped. If it still can't, it shows an error and stays on the song: press play to try again from the same spot.
+- A song whose download was cut is downloaded again next time, instead of stopping at the same place.
+- Starting two songs in quick succession could stop the second one.
+
 ## 0.5.1 — 2026-11-24
 
 ### Fixes

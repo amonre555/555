@@ -20,11 +20,13 @@
 use std::{
     io::{self, Read, Seek, SeekFrom},
     path::Path,
+    pin::Pin,
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use parking_lot::{Condvar, Mutex};
@@ -48,6 +50,23 @@ const PEEK: u64 = 32 * 1024;
 /// Nombre de fragments lus à l'avance pendant ce parcours.
 const PEEK_AHEAD: usize = 8;
 
+/// Essais d'affilée sans recevoir le moindre octet avant d'abandonner une adresse HTTP. Avec les
+/// pauses de [`backoff`], une coupure de réseau d'environ 30 s passe inaperçue : le son déjà
+/// reçu continue pendant ce temps.
+const RETRIES: u32 = 7;
+/// Pareil tant que rien n'a été reçu : au lancement d'un morceau, mieux vaut une erreur rapide.
+const RETRIES_AT_START: u32 = 2;
+/// Nombre de fois qu'on relance yt-dlp après une coupure en cours de route.
+const PROCESS_RETRIES: u32 = 3;
+
+/// Pause avant l'essai `n` (à partir de 1) : 0,5 s, 1 s, 2 s, 4 s, puis 8 s.
+fn backoff(n: u32) -> Duration {
+    Duration::from_millis(500 << (n.max(1) - 1).min(4))
+}
+
+/// Redemande l'adresse du même fichier quand le serveur refuse l'ancienne : `(adresse, taille)`.
+pub type Renew = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<(String, u64)>> + Send>> + Send + Sync>;
+
 /// Plages reçues : triées, disjointes, et jamais contiguës (deux plages qui se touchent sont
 /// fusionnées).
 #[derive(Default)]
@@ -56,6 +75,11 @@ struct Parts(Vec<(u64, Vec<u8>)>);
 impl Parts {
     fn end(&self, i: usize) -> u64 {
         self.0[i].0 + self.0[i].1.len() as u64
+    }
+
+    /// Nombre d'octets reçus, trous exclus.
+    fn received(&self) -> u64 {
+        self.0.iter().map(|(_, b)| b.len() as u64).sum()
     }
 
     /// Octets reçus d'affilée depuis le début du fichier.
@@ -130,6 +154,8 @@ struct State {
     parts: Parts,
     done: bool,
     error: Option<String>,
+    /// Dernière erreur d'une source, en attendant de savoir si une autre finit le travail.
+    last_error: Option<String>,
     /// Taille totale attendue, si connue.
     total: Option<u64>,
     /// Octet qu'un lecteur attend (voir [`Fetcher`]).
@@ -176,6 +202,11 @@ impl Shared {
     /// Une source a fini. Le téléchargement se termine quand le fichier est complet, ou quand la
     /// dernière source s'arrête (son erreur, s'il y en a une, est alors celle du téléchargement).
     fn writer_done(&self, result: std::result::Result<(), String>) {
+        if let Err(e) = &result
+            && !e.is_empty()
+        {
+            self.state.lock().last_error = Some(e.clone());
+        }
         let left = self.writers.fetch_sub(1, Ordering::AcqRel) - 1;
         if self.state.lock().full() {
             self.finish(Ok(()));
@@ -186,9 +217,15 @@ impl Shared {
 
     fn finish(&self, result: std::result::Result<(), String>) {
         let mut st = self.state.lock();
-        if let Err(e) = result {
-            st.error = Some(e);
-        }
+        // Un fichier incomplet est toujours un échec, même si personne n'a signalé d'erreur : sans
+        // ça, le lecteur prendrait la coupure pour la fin du morceau.
+        let missing = st.total.is_some_and(|t| (st.parts.prefix().len() as u64) < t);
+        st.error = match result {
+            Err(e) if e.is_empty() => Some(st.last_error.take().unwrap_or_else(|| "download interrupted".into())),
+            Err(e) => Some(e),
+            Ok(()) if missing => Some("download interrupted".into()),
+            Ok(()) => None,
+        };
         st.done = true;
         drop(st);
         self.cond.notify_all();
@@ -248,7 +285,7 @@ impl Download {
     ) -> Result<Self> {
         if let Some(len) = ranged_len {
             let (dl, _) = Self::new(Some(len));
-            dl.spawn_ranged(client, url, len, user_agent, CHUNK);
+            dl.spawn_ranged(client, url, len, user_agent, CHUNK, None);
             return Ok(dl);
         }
         let mut resp = with_ua(client.get(url), user_agent.as_deref()).send().await?.error_for_status()?;
@@ -272,10 +309,11 @@ impl Download {
     }
 
     /// Adresse HTTP directe d'un fichier de `len` octets, seule source (Android : pas de
-    /// yt-dlp). Téléchargée par plages de 1 Mo, comme [`Download::add_http`].
-    pub fn direct(client: &reqwest::Client, url: &str, len: u64) -> Self {
+    /// yt-dlp). Téléchargée par plages de 1 Mo, comme [`Download::add_http`]. `renew` : donne
+    /// une nouvelle adresse si le serveur refuse celle-ci en cours de route.
+    pub fn direct(client: &reqwest::Client, url: &str, len: u64, renew: Option<Renew>) -> Self {
         let (dl, _) = Self::new(Some(len));
-        dl.add_http(client, url, len);
+        dl.spawn_ranged(client, url, len, None, HTTP_CHUNK, renew);
         dl
     }
 
@@ -284,6 +322,8 @@ impl Download {
     ///
     /// `attempts` : jeux d'arguments essayés dans l'ordre. Si un essai échoue **avant d'avoir
     /// envoyé la moindre donnée**, on passe au suivant (ex. mode rapide, puis mode complet).
+    /// S'il échoue en cours de route, on le relance : il repart du début du fichier, et ce qui
+    /// est déjà reçu est ignoré.
     pub fn process(program: &Path, attempts: Vec<Vec<String>>) -> Result<Self> {
         if attempts.is_empty() {
             return Err(Error::Other("no arguments for the program".into()));
@@ -308,15 +348,30 @@ impl Download {
             };
             let mut result = Err("no attempt".to_owned());
             let mut written = 0u64;
-            for args in attempts {
+            let (mut i, mut retries, mut started) = (0, 0, false);
+            while i < attempts.len() {
                 if shared.cancelled() || shared.complete() {
                     result = Ok(());
                     break;
                 }
-                result = run_process(&shared, &program, &args, &mut written).await;
-                if result.is_ok() || written > 0 || shared.cancelled() || shared.complete() {
+                written = 0;
+                result = run_process(&shared, &program, &attempts[i], &mut written).await;
+                if result.is_ok() || shared.cancelled() || shared.complete() {
                     break;
                 }
+                started |= written > 0;
+                if !started {
+                    i += 1;
+                    continue;
+                }
+                if retries == PROCESS_RETRIES {
+                    break;
+                }
+                retries += 1;
+                if written == 0 {
+                    i = (i + 1) % attempts.len();
+                }
+                tokio::time::sleep(backoff(retries + 1)).await;
             }
             // Fin de flux : la taille exacte est maintenant connue.
             if result.is_ok() && !shared.complete() {
@@ -339,16 +394,24 @@ impl Download {
             return;
         }
         self.set_len_hint(len);
-        self.spawn_ranged(client, url, len, None, HTTP_CHUNK);
+        self.spawn_ranged(client, url, len, None, HTTP_CHUNK, None);
     }
 
-    fn spawn_ranged(&self, client: &reqwest::Client, url: &str, len: u64, ua: Option<String>, chunk: u64) {
+    /// Annonce une source qui arrive (son adresse est encore en cours de recherche) : tant que
+    /// la réservation existe, l'échec des autres sources ne termine pas le téléchargement.
+    pub fn reserve(&self) -> Reservation {
+        self.shared.writers.fetch_add(1, Ordering::AcqRel);
+        Reservation(self.shared.clone())
+    }
+
+    fn spawn_ranged(&self, client: &reqwest::Client, url: &str, len: u64, ua: Option<String>, chunk: u64, renew: Option<Renew>) {
         let shared = self.shared.clone();
         shared.writers.fetch_add(1, Ordering::AcqRel);
         let fetcher = Fetcher {
             shared: shared.clone(),
             client: client.clone(),
-            url: url.to_owned(),
+            url: Mutex::new(url.to_owned()),
+            renew,
             ua,
             len,
             chunk,
@@ -378,10 +441,10 @@ impl Download {
         self.shared.state.lock().total
     }
 
-    /// Échec sans aucune donnée reçue.
+    /// Téléchargement terminé sans avoir tout reçu : à refaire, pas à réutiliser.
     pub fn failed(&self) -> bool {
         let st = self.shared.state.lock();
-        st.done && st.error.is_some() && st.parts.0.is_empty()
+        st.done && st.error.is_some()
     }
 
     /// Attend d'avoir assez de données pour démarrer, puis renvoie un lecteur.
@@ -401,7 +464,34 @@ impl Download {
         if st.parts.prefix().is_empty() {
             return Err(Error::Other(st.error.clone().unwrap_or_else(|| "empty stream".into())));
         }
-        Ok(StreamReader { shared: self.shared.clone(), _guard: self.guard.clone(), pos: 0, quick_open: None })
+        Ok(StreamReader { shared: self.shared.clone(), _guard: self.guard.clone(), pos: 0, quick_open: None, flags: Arc::default() })
+    }
+}
+
+/// Voir [`Download::reserve`].
+pub struct Reservation(Arc<Shared>);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.writer_done(Err(String::new()));
+    }
+}
+
+/// Pourquoi une requête a échoué.
+enum FetchError {
+    /// Le serveur refuse cette adresse (expirée, interdite…) : insister ne sert à rien.
+    Refused(String),
+    /// Réseau coupé, serveur en panne ou surchargé : on peut réessayer.
+    Temporary(String),
+}
+
+impl From<Error> for FetchError {
+    fn from(e: Error) -> Self {
+        let text = e.to_string();
+        match &e {
+            Error::Http(h) if h.status().is_some_and(|s| s.is_client_error() && s != 408 && s != 429) => Self::Refused(text),
+            _ => Self::Temporary(text),
+        }
     }
 }
 
@@ -415,12 +505,15 @@ impl Download {
 /// (positions lues dans l'atome `sidx`), on lit les [`PEEK_AHEAD`] fragments suivants en
 /// parallèle, quelques Ko chacun, au lieu de tout télécharger.
 ///
+/// Une requête qui échoue est réessayée (voir [`RETRIES`]), à partir du premier octet manquant.
+///
 /// Si le serveur ignore `Range` (réponse 200), le fichier entier arrive du début : on le lit
 /// jusqu'au bout, sans suivre les sauts.
 struct Fetcher {
     shared: Arc<Shared>,
     client: reqwest::Client,
-    url: String,
+    url: Mutex<String>,
+    renew: Option<Renew>,
     ua: Option<String>,
     len: u64,
     chunk: u64,
@@ -441,6 +534,7 @@ impl Fetcher {
     async fn run(&self) -> std::result::Result<(), String> {
         let mut cursor = 0u64;
         let mut peeks = Peeks::default();
+        let mut failures = 0u32;
         loop {
             if self.shared.cancelled() || self.shared.complete() {
                 return Ok(());
@@ -456,6 +550,7 @@ impl Fetcher {
                 };
                 (start, (start + self.chunk).min(st.parts.next_start(start, self.len)))
             };
+            let before = self.shared.state.lock().parts.received();
             let pos = AtomicU64::new(start);
             let restart = {
                 let fetch = self.fetch(start, end, &pos);
@@ -463,21 +558,58 @@ impl Fetcher {
                 loop {
                     tokio::select! {
                         r = &mut fetch => {
-                            r?;
-                            break None;
+                            break Err(r);
                         }
                         _ = self.shared.wake.notified() => {
                             if self.shared.cancelled() {
                                 return Ok(());
                             }
                             if let Some(w) = self.on_want(&mut peeks, pos.load(Ordering::Relaxed)) {
-                                break Some(w);
+                                break Ok(w);
                             }
                         }
                     }
                 }
             };
-            cursor = restart.unwrap_or_else(|| pos.load(Ordering::Relaxed));
+            let outcome = match restart {
+                Ok(w) => {
+                    cursor = w;
+                    continue;
+                }
+                Err(outcome) => outcome,
+            };
+            cursor = pos.load(Ordering::Relaxed);
+            let grew = self.shared.state.lock().parts.received() > before;
+            if grew {
+                failures = 0;
+            }
+            let error = match outcome {
+                Ok(()) if grew => continue,
+                // Réponse vide : sans cette limite, on redemanderait la même plage sans fin.
+                Ok(()) => FetchError::Temporary("empty response".into()),
+                Err(e) => e,
+            };
+            failures += 1;
+            let empty = self.shared.state.lock().parts.0.is_empty();
+            let limit = if empty { RETRIES_AT_START } else { RETRIES };
+            let (text, refused) = match error {
+                FetchError::Refused(e) => (e, true),
+                FetchError::Temporary(e) => (e, false),
+            };
+            if failures > limit || (refused && (self.renew.is_none() || failures > RETRIES_AT_START)) {
+                return Err(text);
+            }
+            crate::timing::step(&format!("flux direct : nouvel essai {failures} ({text})"), self.shared.born);
+            if refused && let Some(renew) = &self.renew {
+                match renew().await {
+                    // Une autre taille = un autre fichier : le mélanger au premier donnerait du bruit.
+                    Some((url, len)) if len == self.len => *self.url.lock() = url,
+                    Some(_) => return Err(text),
+                    None => tokio::time::sleep(backoff(failures)).await,
+                }
+            } else {
+                tokio::time::sleep(backoff(failures)).await;
+            }
         }
     }
 
@@ -514,7 +646,7 @@ impl Fetcher {
 
     /// Lit `start..end` à part (début d'un fragment MP4).
     fn spawn_peek(&self, start: u64, end: u64) {
-        let (shared, client, url, ua) = (self.shared.clone(), self.client.clone(), self.url.clone(), self.ua.clone());
+        let (shared, client, url, ua) = (self.shared.clone(), self.client.clone(), self.url.lock().clone(), self.ua.clone());
         let no_peek = self.no_peek.clone();
         tokio::spawn(async move {
             let result = async {
@@ -542,16 +674,15 @@ impl Fetcher {
     }
 
     /// Télécharge `start..end` dans le tampon. `pos` : position atteinte.
-    async fn fetch(&self, start: u64, end: u64, pos: &AtomicU64) -> std::result::Result<(), String> {
-        let mut resp = range_request(&self.client, &self.url, self.ua.as_deref(), start, end)
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn fetch(&self, start: u64, end: u64, pos: &AtomicU64) -> std::result::Result<(), FetchError> {
+        let url = self.url.lock().clone();
+        let mut resp = range_request(&self.client, &url, self.ua.as_deref(), start, end).await?;
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             // `Range` ignoré : tout le fichier arrive, depuis le début.
             self.no_range.store(true, Ordering::Relaxed);
             pos.store(0, Ordering::Relaxed);
         }
-        while let Some(bytes) = resp.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(bytes) = resp.chunk().await.map_err(Error::from)? {
             if self.shared.cancelled() || self.shared.complete() {
                 return Ok(());
             }
@@ -684,6 +815,39 @@ pub struct StreamReader {
     pos: u64,
     /// Ouverture rapide d'un MP4 fragmenté, voir [`StreamReader::quick_open_mp4`].
     quick_open: Option<QuickOpen>,
+    flags: Arc<Flags>,
+}
+
+#[derive(Default)]
+struct Flags {
+    /// Le lecteur a buté sur un octet qui n'arrivera jamais.
+    broken: AtomicBool,
+    /// Plus personne n'écoute ce lecteur.
+    aborted: AtomicBool,
+}
+
+/// Suivi d'un [`StreamReader`] confié au décodeur. Ne retient pas le fichier en mémoire.
+pub struct StreamHandle {
+    flags: Arc<Flags>,
+    shared: Weak<Shared>,
+}
+
+impl StreamHandle {
+    /// Le son s'est arrêté parce que le téléchargement a échoué, pas parce que le fichier est
+    /// fini (le décodeur ne fait pas la différence).
+    pub fn broken(&self) -> bool {
+        self.flags.broken.load(Ordering::SeqCst)
+    }
+
+    /// Débloque tout de suite une lecture qui attend le réseau, et fait échouer les suivantes.
+    pub fn abort(&self) {
+        self.flags.aborted.store(true, Ordering::SeqCst);
+        if let Some(shared) = self.shared.upgrade() {
+            // Sous le verrou : la lecture ne peut pas s'endormir juste après l'avoir vérifié.
+            let _st = shared.state.lock();
+            shared.cond.notify_all();
+        }
+    }
 }
 
 /// Pendant l'ouverture du décodeur : au-delà de `cutoff`, le fichier est présenté comme un
@@ -709,6 +873,10 @@ impl Drop for QuickOpenGuard {
 }
 
 impl StreamReader {
+    pub fn handle(&self) -> StreamHandle {
+        StreamHandle { flags: self.flags.clone(), shared: Arc::downgrade(&self.shared) }
+    }
+
     pub fn total_len(&self) -> Option<u64> {
         self.shared.state.lock().total
     }
@@ -794,6 +962,9 @@ impl Read for StreamReader {
         // Attendre que les données demandées soient arrivées, en disant à la source par plages
         // où l'on en est.
         loop {
+            if self.flags.aborted.load(Ordering::SeqCst) {
+                return Err(io::Error::other("playback stopped"));
+            }
             if st.total.is_some_and(|t| t > 0 && self.pos >= t) {
                 return Ok(0);
             }
@@ -809,7 +980,10 @@ impl Read for StreamReader {
         let avail = st.parts.at(self.pos);
         if avail.is_empty() {
             return match &st.error {
-                Some(e) => Err(io::Error::other(e.clone())),
+                Some(e) => {
+                    self.flags.broken.store(true, Ordering::SeqCst);
+                    Err(io::Error::other(e.clone()))
+                }
                 None => Ok(0),
             };
         }
@@ -886,7 +1060,7 @@ mod tests {
         shared.writers.fetch_add(1, Ordering::AcqRel);
         shared.push_at(0, &head);
         shared.push_at(head.len() as u64, &mdat[..100]);
-        let mut r = StreamReader { shared: shared.clone(), _guard: dl.guard.clone(), pos: 0, quick_open: None };
+        let mut r = StreamReader { shared: shared.clone(), _guard: dl.guard.clone(), pos: 0, quick_open: None, flags: Arc::default() };
         let guard = r.quick_open_mp4();
 
         // Au-delà des atomes complets : un atome `free` jusqu'à la fin, lu sans attendre.
@@ -949,6 +1123,12 @@ mod tests {
 
     impl Server {
         fn start(data: Arc<Vec<u8>>, ranges: bool) -> Self {
+            Self::faulty(data, ranges, |_, _| None)
+        }
+
+        /// `fault(chemin, début)` : réponse d'erreur (« 403 Forbidden »…) à la place des données.
+        fn faulty(data: Arc<Vec<u8>>, ranges: bool, fault: impl Fn(&str, u64) -> Option<&'static str> + Send + Sync + 'static) -> Self {
+            let fault = Arc::new(fault);
             use std::io::{BufRead, BufReader, Write};
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/song.m4a", listener.local_addr().unwrap());
@@ -956,14 +1136,18 @@ mod tests {
             let log2 = log.clone();
             std::thread::spawn(move || {
                 for conn in listener.incoming().flatten() {
-                    let (data, log) = (data.clone(), log2.clone());
+                    let (data, log, fault) = (data.clone(), log2.clone(), fault.clone());
                     std::thread::spawn(move || {
                         let mut reader = BufReader::new(conn.try_clone().unwrap());
                         let mut range = None;
+                        let mut path = String::new();
                         loop {
                             let mut line = String::new();
                             if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                                 break;
+                            }
+                            if path.is_empty() {
+                                path = line.split(' ').nth(1).unwrap_or_default().to_owned();
                             }
                             if let Some(r) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
                                 let (a, b) = r.trim().split_once('-').unwrap();
@@ -978,8 +1162,12 @@ mod tests {
                             }
                             None => (0, len, "HTTP/1.1 200 OK\r\n".to_owned()),
                         };
-                        log.lock().push((start, end));
                         let mut conn = conn;
+                        if let Some(status) = fault(&path, start) {
+                            let _ = conn.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+                            return;
+                        }
+                        log.lock().push((start, end));
                         let head = format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n", end - start);
                         if conn.write_all(head.as_bytes()).is_err() {
                             return;
@@ -1030,7 +1218,7 @@ mod tests {
     async fn jump_forward_downloads_from_the_target() {
         let data = song();
         let server = Server::start(data.clone(), true);
-        let dl = Download::direct(&client(), &server.url, SIZE as u64);
+        let dl = Download::direct(&client(), &server.url, SIZE as u64, None);
         let r = dl.reader().await.unwrap();
         let at = 6 * (1 << 20) + 123;
         let (_r, got) = read_at(r, SeekFrom::Start(at as u64), 1000).await;
@@ -1044,7 +1232,7 @@ mod tests {
     async fn going_back_reuses_what_was_received() {
         let data = song();
         let server = Server::start(data.clone(), true);
-        let dl = Download::direct(&client(), &server.url, SIZE as u64);
+        let dl = Download::direct(&client(), &server.url, SIZE as u64, None);
         let r = dl.reader().await.unwrap();
         let (r, _) = read_at(r, SeekFrom::Start(0), 200 * 1024).await;
         let far = 6 << 20;
@@ -1063,7 +1251,7 @@ mod tests {
     async fn end_of_file() {
         let data = song();
         let server = Server::start(data.clone(), true);
-        let dl = Download::direct(&client(), &server.url, SIZE as u64);
+        let dl = Download::direct(&client(), &server.url, SIZE as u64, None);
         let r = dl.reader().await.unwrap();
         let (r, got) = read_at(r, SeekFrom::End(-100), 100).await;
         assert_eq!(got, data[SIZE - 100..]);
@@ -1082,12 +1270,105 @@ mod tests {
     async fn source_without_range_reads_from_the_start() {
         let data = song();
         let server = Server::start(data.clone(), false);
-        let dl = Download::direct(&client(), &server.url, SIZE as u64);
+        let dl = Download::direct(&client(), &server.url, SIZE as u64, None);
         let r = dl.reader().await.unwrap();
         let at = 6 << 20;
         let (_r, got) = read_at(r, SeekFrom::Start(at as u64), 1000).await;
         assert_eq!(got, data[at..at + 1000]);
         // Une seule requête, tout le fichier depuis le début.
         assert_eq!(*server.log.lock(), vec![(0, SIZE as u64)]);
+    }
+
+    const MB: u64 = 1 << 20;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_temporary_error_is_retried() {
+        let data = song();
+        let left = AtomicUsize::new(2);
+        let server = Server::faulty(data.clone(), true, move |_, at| {
+            let fail = at >= 3 * MB && left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+            fail.then_some("503 Service Unavailable")
+        });
+        let dl = Download::direct(&client(), &server.url, SIZE as u64, None);
+        let r = dl.reader().await.unwrap();
+        let h = r.handle();
+        let (_r, all) = read_at(r, SeekFrom::Start(0), SIZE).await;
+        assert!(all == *data);
+        assert!(!h.broken() && !dl.failed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_address_is_renewed() {
+        let data = song();
+        let server = Server::faulty(data.clone(), true, |path, at| (path != "/new" && at >= 2 * MB).then_some("403 Forbidden"));
+        let new = server.url.replace("song.m4a", "new");
+        let renew: Renew = Arc::new(move || {
+            let new = new.clone();
+            Box::pin(async move { Some((new, SIZE as u64)) })
+        });
+        let dl = Download::direct(&client(), &server.url, SIZE as u64, Some(renew));
+        let (_r, all) = read_at(dl.reader().await.unwrap(), SeekFrom::Start(0), SIZE).await;
+        assert!(all == *data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_download_is_an_error_not_the_end() {
+        let server = Server::faulty(song(), true, |_, at| (at >= 2 * MB).then_some("403 Forbidden"));
+        let dl = Download::direct(&client(), &server.url, SIZE as u64, None);
+        let r = dl.reader().await.unwrap();
+        let h = r.handle();
+        let (mut r, _) = read_at(r, SeekFrom::Start(0), 2 * MB as usize).await;
+        let end = tokio::task::spawn_blocking(move || r.read(&mut [0u8; 10])).await.unwrap();
+        assert!(end.is_err());
+        assert!(h.broken());
+        assert!(dl.failed(), "un fichier incomplet ne doit pas être réutilisé");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aborting_wakes_a_waiting_reader() {
+        let (dl, shared) = Download::new(Some(1000));
+        shared.writers.fetch_add(1, Ordering::AcqRel);
+        shared.push_at(0, &[1; 10]);
+        let mut r = StreamReader { shared: shared.clone(), _guard: dl.guard.clone(), pos: 10, quick_open: None, flags: Arc::default() };
+        let h = r.handle();
+        let waiting = tokio::task::spawn_blocking(move || r.read(&mut [0u8; 10]).is_err());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        h.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(2), waiting).await.unwrap().unwrap());
+        assert!(!h.broken());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_still_being_looked_up_keeps_the_download_alive() {
+        let data = song();
+        let server = Server::start(data.clone(), true);
+        let dl = Download::process_when_ready(async { Err(Error::Other("no program".into())) });
+        let slot = dl.reserve();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!dl.failed());
+        dl.add_http(&client(), &server.url, SIZE as u64);
+        drop(slot);
+        let (_r, all) = read_at(dl.reader().await.unwrap(), SeekFrom::Start(0), SIZE).await;
+        assert!(all == *data);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_program_cut_midway_is_run_again() {
+        let dir = std::env::temp_dir().join(format!("yato-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1er passage : la moitié du fichier puis un échec ; 2e : tout.
+        let script = format!(
+            "if mkdir {d}/once 2>/dev/null; then head -c 200000 /dev/zero; exit 1; fi; head -c 400000 /dev/zero",
+            d = dir.display()
+        );
+        let dl = Download::process(Path::new("/bin/sh"), vec![vec!["-c".into(), script]]).unwrap();
+        let (mut r, _) = read_at(dl.reader().await.unwrap(), SeekFrom::Start(0), 400_000).await;
+        // Attend la fin du programme.
+        assert_eq!(tokio::task::spawn_blocking(move || r.read(&mut [0u8; 10]).unwrap()).await.unwrap(), 0);
+        assert_eq!(dl.total_len(), Some(400_000));
+        assert!(!dl.failed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
