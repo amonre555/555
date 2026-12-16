@@ -2,13 +2,16 @@
 
 What's new in 555, version by version. The latest is at the top.
 
-## Unreleased
+## 0.5.2 — 2026-12-16
 
 ### Fixes
 
 - Songs no longer skip to the next one by themselves when the connection drops or YouTube cuts the download. 555 now resumes the download, or reloads the song where it stopped. If it still can't, it shows an error and stays on the song: press play to try again from the same spot.
 - A song whose download was cut is downloaded again next time, instead of stopping at the same place.
 - Starting two songs in quick succession could stop the second one.
+- iPhone: the lock screen, Dynamic Island and Control Center keep the right song, cover and time, and no longer show ±15 s buttons instead of previous / next.
+- iPhone: after a call, Siri or AirPods moving to another device, the sound comes back when you press play.
+- iPhone: taking your AirPods out or unplugging headphones pauses the music instead of playing it on the speaker.
 
 ## 0.5.1 — 2026-11-24
 

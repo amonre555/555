@@ -7567,7 +7567,9 @@ dependencies = [
 name = "yato"
 version = "0.5.1"
 dependencies = [
+ "block2",
  "discord-rich-presence",
+ "dispatch2",
  "objc2",
  "parking_lot 0.13.0",
  "percent-encoding",

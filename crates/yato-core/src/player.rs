@@ -341,6 +341,9 @@ pub struct Controller {
     speed: std::sync::atomic::AtomicU32,
     /// Appareil de sortie (haut-parleurs, casque…).
     output: Output,
+    /// Téléphone : le système a coupé la sortie (appel, Siri, AirPods passés sur un autre
+    /// appareil). Elle est rouverte au prochain lancement du son.
+    output_lost: std::sync::atomic::AtomicBool,
 }
 
 impl Controller {
@@ -384,6 +387,7 @@ impl Controller {
             clocks: Default::default(),
             speed: std::sync::atomic::AtomicU32::new(1f32.to_bits()),
             output,
+            output_lost: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -392,6 +396,19 @@ impl Controller {
     /// du runtime async.
     pub fn set_output(&self, id: Option<String>) -> Result<()> {
         self.output.set(id)
+    }
+
+    /// Téléphone : le système vient de couper la sortie son (interruption). Elle sera
+    /// rouverte, neuve, à la prochaine reprise de la lecture.
+    pub fn output_interrupted(&self) {
+        self.output_lost.store(true, Ordering::SeqCst);
+    }
+
+    /// Rouvre la sortie si le système l'a coupée entre-temps.
+    fn revive_output(&self) {
+        if self.output_lost.swap(false, Ordering::SeqCst) {
+            self.output.reopen();
+        }
     }
 
     /// Sortie qui joue en ce moment (identifiant).
@@ -599,6 +616,9 @@ impl Controller {
         if self.generation.load(Ordering::SeqCst) != generation {
             return;
         }
+        // Avant `append`, qui attend que le morceau précédent soit retiré : avec une sortie coupée
+        // par le système, il attendrait pour toujours.
+        self.revive_output();
         *self.streams[slot].lock() = stream;
         self.players[slot].append(FxSource::new(source, self.fx.clone(), self.clocks[slot].clone()));
         self.players[slot].play();
@@ -782,6 +802,26 @@ impl Controller {
         Ok(Opened { duration, start, streamed })
     }
 
+    /// Met en pause, y compris un morceau en cours de chargement : il ne démarrera pas, et
+    /// « lecture » le relancera à la même position. Renvoie `false` si rien ne jouait.
+    pub async fn pause(&self) -> Result<bool> {
+        {
+            let mut st = self.state.lock();
+            match st.status {
+                Status::Playing => {}
+                Status::Loading => {
+                    st.status = Status::Idle;
+                    st.resume_at = Some(st.resume_at.unwrap_or(0.0));
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                    return Ok(true);
+                }
+                _ => return Ok(false),
+            }
+        }
+        self.toggle().await?;
+        Ok(true)
+    }
+
     pub async fn toggle(&self) -> Result<()> {
         let status = self.state.lock().status;
         match status {
@@ -796,6 +836,7 @@ impl Controller {
                 self.player().pause();
             }
             Status::Paused => {
+                self.revive_output();
                 self.player().play();
                 self.state.lock().status = Status::Playing;
             }

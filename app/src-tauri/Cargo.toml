@@ -29,7 +29,10 @@ tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
 
 # iPhone : réglage natif de la WebView (marges du système, voir lib.rs), et écran verrouillé /
-# Dynamic Island / Centre de contrôle (« À l'écoute », même code que sur macOS).
+# Dynamic Island / Centre de contrôle / voiture (« À l'écoute », écrit pour iOS dans media.rs ;
+# souvlaki ne sert qu'à partager ses types avec les autres systèmes).
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
 souvlaki = "0.9.3"
